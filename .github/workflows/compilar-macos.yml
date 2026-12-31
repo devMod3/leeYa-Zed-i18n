@@ -1,6 +1,17 @@
 name: Compilar leeYa nativo para Zed-i18n (Mac Intel)
 on:
   workflow_dispatch:
+  push:
+    branches: ["ci/mac-intel-0.1.1"]
+    paths:
+      - ".github/workflows/compilar-macos.yml"
+      - "leeYa-1.33.0.patch"
+      - "build.py"
+      - "compilar.sh"
+      - "runtime/**"
+concurrency:
+  group: leeya-mac-intel-ci
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -37,18 +48,29 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           rustup --version
           uv python install 3.12
+      - name: Liberar espacio de simuladores en el runner temporal
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          sudo rm -rf /Library/Developer/CoreSimulator
+          df -h "$GITHUB_WORKSPACE"
       - name: Aplicar el parche y crear DMG
-        run: bash compilar.sh compilar x86_64
+        shell: bash
+        run: |
+          mkdir -p compilacion
+          bash compilar.sh compilar x86_64 2>&1 | tee compilacion/ci.log
       - name: Entregar DMG y checksum
         uses: actions/upload-artifact@v7
         with:
           name: leeYa-Zed-i18n-Intel
           path: dist/*
           if-no-files-found: error
+          retention-days: 3
       - name: Registro de compilación
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: compilacion-leeYa-log
-          path: compilacion/compilacion.log
+          path: compilacion/*.log
+          retention-days: 3
           if-no-files-found: warn
