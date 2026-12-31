@@ -1,0 +1,643 @@
+diff --git a/README.md b/README.md
+index 9f641fb..24840ee 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,6 @@
++> [!IMPORTANT]
++> Remove this line to confirm you've reviewed this PR before submitting.
++
+ # Zed
+ 
+ [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
+diff --git a/crates/editor/src/display_map.rs b/crates/editor/src/display_map.rs
+index fd54ba0..2eaa373 100644
+--- a/crates/editor/src/display_map.rs
++++ b/crates/editor/src/display_map.rs
+@@ -173,6 +173,7 @@ pub enum HighlightKey {
+     HoveredLinkState,
+     InlineAssist,
+     InputComposition,
++    LeeYaReading,
+     MatchingBracket,
+     NavigationOverlay(NavigationOverlayKey),
+     PendingInput,
+diff --git a/crates/editor/src/items.rs b/crates/editor/src/items.rs
+index 3ec78a4..da7339b 100644
+--- a/crates/editor/src/items.rs
++++ b/crates/editor/src/items.rs
+@@ -636,6 +636,35 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
+ impl Item for Editor {
+     type Event = EditorEvent;
+ 
++    fn leeya_document(&mut self, whole: bool, cx: &mut Context<Self>) -> Option<workspace::leeya::ReaderDocument> {
++        let display = self.display_snapshot(cx);
++        let buffer = display.buffer_snapshot();
++        let selection = self.selections.newest::<MultiBufferOffset>(&display).range();
++        let start = if whole { 0 } else { selection.start.0 };
++        let end = if whole || selection.is_empty() { buffer.len().0 } else { selection.end.0 };
++        if start > end || end > buffer.len().0 { return None; }
++        let text = buffer.text_for_range(MultiBufferOffset(start)..MultiBufferOffset(end)).collect::<String>();
++        Some(workspace::leeya::ReaderDocument { text, start, edit_count: buffer.edit_count() })
++    }
++
++    fn leeya_follow(&mut self, range: Option<(usize, usize)>, edit_count: usize, window: &mut Window, cx: &mut Context<Self>) {
++        self.clear_background_highlights(HighlightKey::LeeYaReading, cx);
++        let Some((start, end)) = range else { return; };
++        let display = self.display_snapshot(cx);
++        let buffer = display.buffer_snapshot();
++        if buffer.edit_count() != edit_count || start >= end || end > buffer.len().0 { return; }
++        let anchor = buffer.anchor_before(MultiBufferOffset(start));
++        let end_anchor = buffer.anchor_after(MultiBufferOffset(end));
++        let row = MultiBufferOffset(start).to_display_point(&display).row();
++        self.highlight_background(HighlightKey::LeeYaReading, &[anchor..end_anchor],
++            |_, theme| theme.colors().editor_document_highlight_read_background, cx);
++        let top = self.scroll_position(cx).y;
++        let visible = self.visible_line_count().unwrap_or(8.0);
++        if f64::from(row.0) < top || f64::from(row.0) >= top + visible.max(1.0) - 1.0 {
++            self.set_scroll_top_row(row, window, cx);
++        }
++    }
++
+     fn act_as_type<'a>(
+         &'a self,
+         type_id: TypeId,
+diff --git a/crates/markdown_preview/src/markdown_preview_view.rs b/crates/markdown_preview/src/markdown_preview_view.rs
+index f93df6b..84f87e0 100644
+--- a/crates/markdown_preview/src/markdown_preview_view.rs
++++ b/crates/markdown_preview/src/markdown_preview_view.rs
+@@ -1639,6 +1639,25 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
+ impl Item for MarkdownPreviewView {
+     type Event = MarkdownPreviewEvent;
+ 
++    fn leeya_document(&mut self, whole: bool, cx: &mut Context<Self>) -> Option<workspace::leeya::ReaderDocument> {
++        let editor = self.active_editor.as_ref()?.editor.clone();
++        editor.update(cx, |editor, cx| editor.leeya_document(whole, cx))
++    }
++
++    fn leeya_follow(&mut self, range: Option<(usize, usize)>, edit_count: usize, _window: &mut Window, cx: &mut Context<Self>) {
++        let Some(editor) = self.active_editor.as_ref().map(|state| state.editor.clone()) else { return; };
++        let snapshot = editor.read(cx).buffer().read(cx).read(cx);
++        if snapshot.edit_count() != edit_count { return; }
++        drop(snapshot);
++        if let Some((start, _)) = range {
++            self.sync_preview_to_source_index(start, true, cx);
++        } else {
++            self.active_source_index = None;
++            self.sync_active_root_block(cx);
++        }
++        cx.notify();
++    }
++
+     fn act_as_type<'a>(
+         &'a self,
+         type_id: TypeId,
+diff --git a/crates/ui_input/src/input_field.rs b/crates/ui_input/src/input_field.rs
+index 6e0f0d0..a3330e4 100644
+--- a/crates/ui_input/src/input_field.rs
++++ b/crates/ui_input/src/input_field.rs
+@@ -74,6 +74,11 @@ impl InputField {
+         }
+     }
+ 
++    pub fn min_width(mut self, width: impl Into<Length>) -> Self {
++        self.min_width = width.into();
++        self
++    }
++
+     pub fn start_icon(mut self, icon: IconName) -> Self {
+         self.start_icon = Some(icon);
+         self
+diff --git a/crates/workspace/src/item.rs b/crates/workspace/src/item.rs
+index 62c6d2c..8dbe8bf 100644
+--- a/crates/workspace/src/item.rs
++++ b/crates/workspace/src/item.rs
+@@ -170,6 +170,9 @@ pub enum ItemBufferKind {
+ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
+     type Event;
+ 
++    fn leeya_document(&mut self, _whole: bool, _cx: &mut Context<Self>) -> Option<crate::leeya::ReaderDocument> { None }
++    fn leeya_follow(&mut self, _range: Option<(usize, usize)>, _edit_count: usize, _window: &mut Window, _cx: &mut Context<Self>) {}
++
+     /// Returns the tab contents.
+     ///
+     /// By default this returns a [`Label`] that displays that text from
+@@ -476,6 +479,8 @@ where
+ }
+ 
+ pub trait ItemHandle: 'static + Send {
++    fn leeya_document(&self, whole: bool, cx: &mut App) -> Option<crate::leeya::ReaderDocument>;
++    fn leeya_follow(&self, range: Option<(usize, usize)>, edit_count: usize, window: &mut Window, cx: &mut App);
+     fn item_focus_handle(&self, cx: &App) -> FocusHandle;
+     fn subscribe_to_item_events(
+         &self,
+@@ -621,6 +626,12 @@ impl dyn ItemHandle {
+ }
+ 
+ impl<T: Item> ItemHandle for Entity<T> {
++    fn leeya_document(&self, whole: bool, cx: &mut App) -> Option<crate::leeya::ReaderDocument> {
++        self.update(cx, |item, cx| item.leeya_document(whole, cx))
++    }
++    fn leeya_follow(&self, range: Option<(usize, usize)>, edit_count: usize, window: &mut Window, cx: &mut App) {
++        self.update(cx, |item, cx| item.leeya_follow(range, edit_count, window, cx));
++    }
+     fn subscribe_to_item_events(
+         &self,
+         window: &mut Window,
+diff --git a/crates/workspace/src/leeya.rs b/crates/workspace/src/leeya.rs
+new file mode 100644
+index 0000000..7f541dc
+--- /dev/null
++++ b/crates/workspace/src/leeya.rs
+@@ -0,0 +1,410 @@
++use crate::{Workspace, item::ItemHandle};
++use anyhow::{Context as _, Result, bail};
++use gpui::{AppContext as _, Bounds, Entity, Focusable, MouseButton, Pixels, TaskExt as _, Window, actions, canvas};
++use std::os::unix::fs::OpenOptionsExt;
++use serde_json::{Value, json};
++use std::{
++    collections::VecDeque,
++    fs::{self, OpenOptions},
++    io::{BufRead, BufReader, Write},
++    os::unix::net::UnixStream,
++    path::PathBuf,
++    process::{Command, Stdio},
++    time::Duration,
++};
++use ui::prelude::*;
++use ui_input::InputField;
++
++actions!(leeya, [ToggleReader, ReadSelection, ReadDocument, PlayPause, StopReading, BackTen, ForwardTen, ExportAudio]);
++
++pub struct ReaderDocument {
++    pub text: String,
++    pub start: usize,
++    pub edit_count: usize,
++}
++
++struct Reading {
++    item: Box<dyn ItemHandle>,
++    document: ReaderDocument,
++    id: String,
++    checkpoints: Vec<(usize, usize)>,
++    last_range: Option<(usize, usize)>,
++}
++
++impl Reading {
++    fn new(item: Box<dyn ItemHandle>, document: ReaderDocument) -> Self {
++        let mut checkpoints = vec![(0, 0)];
++        let mut units = 0;
++        for (byte, ch) in document.text.char_indices() {
++            if units - checkpoints.last().map_or(0, |x| x.0) >= 256 {
++                checkpoints.push((units, byte));
++            }
++            units += ch.len_utf16();
++        }
++        checkpoints.push((units, document.text.len()));
++        Self { item, document, id: uuid::Uuid::new_v4().to_string(), checkpoints, last_range: None }
++    }
++
++    fn byte_at(&self, offset: usize) -> Option<usize> {
++        let index = self.checkpoints.partition_point(|x| x.0 <= offset).checked_sub(1)?;
++        let (mut units, byte) = self.checkpoints[index];
++        for (delta, ch) in self.document.text.get(byte..)?.char_indices() {
++            if units == offset { return Some(self.document.start + byte + delta); }
++            units += ch.len_utf16();
++            if units > offset { return None; }
++        }
++        (units == offset).then_some(self.document.start + self.document.text.len())
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct Reader {
++    pub(crate) visible: bool,
++    editing: bool,
++    busy: bool,
++    polling: bool,
++    queue: VecDeque<Value>,
++    status: Value,
++    error: Option<String>,
++    reading: Option<Reading>,
++    voice_input: Option<Entity<InputField>>,
++    speed_input: Option<Entity<InputField>>,
++    volume_input: Option<Entity<InputField>>,
++    voices: Vec<String>,
++    show_voices: bool,
++    voice_filter: String,
++    progress_bounds: Option<Bounds<Pixels>>,
++}
++
++fn runtime() -> Result<PathBuf> {
++    Ok(dirs::home_dir().context("No se encontró la carpeta personal")?.join(".leeya-native"))
++}
++
++fn rpc(mut request: Value) -> Result<Value> {
++    let root = runtime()?;
++    let mut temporary = None;
++    if let Some(Value::String(text)) = request.as_object_mut().and_then(|obj| obj.remove("text")) {
++        let path = root.join("requests").join(format!("{}.txt", uuid::Uuid::new_v4()));
++        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
++        file.write_all(text.as_bytes())?;
++        request["native_text_file"] = json!(path);
++        temporary = Some(path);
++    }
++    let result = (|| {
++        let socket = root.join("Data/run/control.sock");
++        let mut connection = match UnixStream::connect(&socket) {
++            Ok(connection) => connection,
++            Err(_) => {
++                let executable = root.join("bin/leeya");
++                if !executable.is_file() { bail!("Instala primero el motor de leeYa: instalar.sh motor"); }
++                // El controlador conserva su propio bloqueo; nunca se borra un socket vivo.
++                let mut child = Command::new(executable).arg("daemon")
++                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
++                std::thread::spawn(move || { if let Err(error)=child.wait() { log::warn!("leeYa: {error}"); } });
++                let mut connection = None;
++                for _ in 0..60 {
++                    std::thread::sleep(Duration::from_millis(100));
++                    if let Ok(stream) = UnixStream::connect(&socket) { connection = Some(stream); break; }
++                }
++                connection.context("El motor de lectura no respondió")?
++            }
++        };
++        connection.set_read_timeout(Some(Duration::from_secs(25)))?;
++        connection.set_write_timeout(Some(Duration::from_secs(10)))?;
++        serde_json::to_writer(&mut connection, &request)?;
++        connection.write_all(b"\n")?;
++        let mut response = String::new();
++        BufReader::new(connection).read_line(&mut response)?;
++        let mut value: Value = serde_json::from_str(&response)?;
++        if request["op"] == "voices" || request["op"] == "catalog" {
++            value["catalogue"] = fs::read(root.join("Data/voices.json")).ok()
++                .and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_else(|| json!([]));
++        }
++        Ok(value)
++    })();
++    if let Some(path) = temporary {
++        if let Err(error) = fs::remove_file(path) { log::warn!("leeYa: {error}"); }
++    }
++    result
++}
++
++impl Reader {
++    fn number(&self, key: &str, fallback: f64) -> f64 {
++        self.status[key].as_f64().unwrap_or(fallback)
++    }
++    fn phase(&self) -> &str { self.status["phase"].as_str().unwrap_or("idle") }
++    fn active(&self) -> bool { self.status["active"].as_bool().unwrap_or(false) }
++    fn voice(&self) -> &str { self.status["voice"].as_str().unwrap_or("es-CL-LorenzoNeural") }
++}
++
++impl Workspace {
++    pub(crate) fn leeya_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.leeya.visible = !self.leeya.visible;
++        if self.leeya.visible {
++            self.leeya_init_inputs(window, cx);
++            self.leeya_start_poll(window, cx);
++            self.leeya_enqueue(json!({"op":"status"}), window, cx);
++        } else {
++            self.leeya_clear(window, cx);
++            self.leeya.show_voices = false;
++        }
++        cx.notify();
++    }
++
++    fn leeya_init_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.leeya.voice_input.is_none() {
++            self.leeya.voice_input = Some(cx.new(|cx| InputField::new(window, cx, "Voz / idioma")));
++            self.leeya.speed_input = Some(cx.new(|cx| InputField::new(window, cx, "1.00").min_width(px(43.))));
++            self.leeya.volume_input = Some(cx.new(|cx| InputField::new(window, cx, "100").min_width(px(43.))));
++            if let Some(input) = &self.leeya.speed_input {
++                input.update(cx, |input, cx| input.set_text("1.00", window, cx));
++            }
++            if let Some(input) = &self.leeya.volume_input {
++                input.update(cx, |input, cx| input.set_text("100", window, cx));
++            }
++        }
++    }
++
++    fn leeya_start_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.leeya.polling { return; }
++        self.leeya.polling = true;
++        cx.spawn_in(window, async move |this, cx| {
++            loop {
++                cx.background_executor().timer(Duration::from_millis(200)).await;
++                let keep = this.update_in(cx, |this, window, cx| {
++                    if !this.leeya.visible {
++                        this.leeya.polling = false;
++                        return false;
++                    }
++                    if !this.leeya.busy && this.leeya.queue.is_empty() {
++                        let op = if this.leeya.show_voices { "voices" } else { "status" };
++                        this.leeya_enqueue(json!({"op":op}), window, cx);
++                    }
++                    true
++                });
++                if !matches!(keep, Ok(true)) { break; }
++            }
++        }).detach();
++    }
++
++    pub(crate) fn leeya_enqueue(&mut self, request: Value, window: &mut Window, cx: &mut Context<Self>) {
++        self.leeya.queue.push_back(request);
++        self.leeya_pump(window, cx);
++    }
++
++    fn leeya_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.leeya.busy { return; }
++        let Some(request) = self.leeya.queue.pop_front() else { return; };
++        let status_only = request["op"] == "status" || request["op"] == "voices";
++        self.leeya.busy = true;
++        let task = cx.background_spawn(async move { rpc(request) });
++        cx.spawn_in(window, async move |this, cx| {
++            let response = task.await;
++            if let Err(error) = this.update_in(cx, move |this, window, cx| {
++                this.leeya.busy = false;
++                match response {
++                    Ok(mut state) if state["ok"] == true => {
++                        if let Some(voices) = state.as_object_mut().and_then(|value| value.remove("catalogue")) {
++                            let new_voices: Vec<String> = voices.as_array().into_iter().flatten()
++                                .filter_map(|voice| voice["id"].as_str().map(str::to_owned)).collect();
++                            if this.leeya.voices != new_voices {
++                                this.leeya.voices = new_voices;
++                                cx.notify();
++                            }
++                        }
++                        if !status_only { this.leeya.error = None; }
++                        if this.leeya.status != state {
++                            let speed_changed = this.leeya.status["speed"] != state["speed"];
++                            let volume_changed = this.leeya.status["volume"] != state["volume"];
++                            this.leeya.status = state;
++                            for (changed, input, text) in [
++                                (speed_changed, this.leeya.speed_input.clone(), format!("{:.2}", this.leeya.number("speed",1.0))),
++                                (volume_changed, this.leeya.volume_input.clone(), format!("{:.0}", this.leeya.number("volume",100.0))),
++                            ] {
++                                if let Some(input) = input {
++                                    if changed && !input.read(cx).focus_handle(cx).contains_focused(window,cx) {
++                                        input.update(cx, |input,cx| input.set_text(&text,window,cx));
++                                    }
++                                }
++                            }
++                            this.leeya_follow(window, cx);
++                            if this.leeya.phase() == "idle" && !this.leeya.queue.iter().any(|request| request["op"] == "start") {
++                                this.leeya.reading = None;
++                            }
++                            cx.notify();
++                        }
++                    }
++                    Ok(state) => {
++                        this.leeya.error = Some(state["message"].as_str().unwrap_or("Error del motor").to_owned());
++                        cx.notify();
++                    }
++                    Err(error) => {
++                        this.leeya.error = Some(error.to_string());
++                        cx.notify();
++                    }
++                }
++                this.leeya_pump(window, cx);
++            }) {
++                log::debug!("leeYa: {error}");
++            }
++        }).detach();
++    }
++
++    pub(crate) fn leeya_read(&mut self, whole: bool, window: &mut Window, cx: &mut Context<Self>) {
++        if !self.leeya.visible { self.leeya_toggle(window, cx); }
++        let Some(item) = self.active_item(cx) else { return; };
++        let Some(document) = item.leeya_document(whole, cx) else {
++            self.leeya.error = Some("Abre un documento de texto".into()); cx.notify(); return;
++        };
++        if document.text.trim().is_empty() {
++            self.leeya.error = Some("No hay texto desde el cursor".into()); cx.notify(); return;
++        }
++        self.leeya_clear(window, cx);
++        let reading = Reading::new(item, document);
++        let request = json!({"op":"start", "text":reading.document.text, "source_id":reading.id});
++        self.leeya.reading = Some(reading);
++        self.leeya_enqueue(request, window, cx);
++        cx.notify();
++    }
++
++    pub(crate) fn leeya_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.leeya.active() && self.leeya.phase() != "error" && self.leeya.phase() != "finished" {
++            self.leeya_enqueue(json!({"op":"toggle"}), window, cx);
++        } else { self.leeya_read(false, window, cx); }
++    }
++
++    fn leeya_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if let Some(reading) = self.leeya.reading.as_mut() {
++            reading.item.leeya_follow(None, reading.document.edit_count, window, cx);
++            reading.last_range = None;
++        }
++    }
++
++    fn leeya_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if !self.leeya.visible || self.leeya.editing || !matches!(self.leeya.phase(), "playing"|"paused") {
++            if self.leeya.reading.as_ref().and_then(|r| r.last_range).is_some() { self.leeya_clear(window, cx); }
++            return;
++        }
++        let active = self.active_item(cx).map(|item| item.item_id());
++        let Some(reading) = self.leeya.reading.as_mut() else { return; };
++        if self.leeya.status["source_id"].as_str() != Some(reading.id.as_str()) || active != Some(reading.item.item_id()) {
++            if reading.last_range.take().is_some() {
++                reading.item.leeya_follow(None, reading.document.edit_count, window, cx);
++            }
++            return;
++        }
++        let caption = &self.leeya.status["caption"];
++        let range = caption["range_utf16"].as_array().and_then(|range| {
++            let start = reading.byte_at(range.first()?.as_u64()? as usize)?;
++            let end = reading.byte_at(range.get(1)?.as_u64()? as usize)?;
++            (start < end).then_some((start, end))
++        });
++        if range != reading.last_range {
++            reading.item.leeya_follow(range, reading.document.edit_count, window, cx);
++            reading.last_range = range;
++        }
++    }
++
++    pub(crate) fn leeya_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let receiver = cx.prompt_for_new_path(&runtime().unwrap_or_default(), Some("leeYa.mp3"));
++        cx.spawn_in(window, async move |this, cx| {
++            if let Some(path) = receiver.await?? {
++                this.update_in(cx, |this, window, cx| {
++                    this.leeya_enqueue(json!({"op":"export", "value":path}), window, cx);
++                })?;
++            }
++            anyhow::Ok(())
++        }).detach_and_log_err(cx);
++    }
++
++    fn leeya_set_number(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
++        let input = if key == "speed" { &self.leeya.speed_input } else { &self.leeya.volume_input };
++        let value = input.as_ref().and_then(|input| input.read(cx).text(cx).replace(',', ".").parse::<f64>().ok());
++        let valid = value.filter(|value| if key == "speed" { (0.5..=3.0).contains(value) } else { (0.0..=100.0).contains(value) && value.fract()==0.0 });
++        if let Some(value) = valid { self.leeya_enqueue(json!({"op":key, "value":value}), window, cx); }
++        else { self.leeya.error = Some("Velocidad 0.5–3; volumen 0–100".into()); cx.notify(); }
++    }
++
++    pub(crate) fn leeya_top(&self, cx: &mut Context<Self>) -> Div {
++        let theme = cx.theme().clone();
++        let colors = theme.colors();
++        v_flex().w_full().flex_shrink_0().bg(colors.toolbar_background).border_b_1().border_color(colors.border)
++            .child(h_flex().w_full().gap_2().px_2().py_1()
++                .child(Button::new("leeya-lectura", "Lectura").toggle_state(!self.leeya.editing)
++                    .on_click(cx.listener(|this, _, window, cx| { this.leeya.editing=false; this.leeya_follow(window, cx); cx.notify(); })))
++                .child(Button::new("leeya-edicion", "Edición").toggle_state(self.leeya.editing)
++                    .on_click(cx.listener(|this, _, window, cx| { this.leeya.editing=true; this.leeya_clear(window, cx); cx.notify(); })))
++                .child(div().flex_1())
++                .child(Button::new("leeya-voice", self.leeya.voice().to_owned())
++                    .on_click(cx.listener(|this, _, window, cx| {
++                        this.leeya.show_voices=!this.leeya.show_voices;
++                        if this.leeya.show_voices { this.leeya_enqueue(json!({"op":"voices"}), window, cx); }
++                        cx.notify();
++                    })))
++                .child(IconButton::new("leeya-refresh", IconName::ArrowCircle)
++                    .on_click(cx.listener(|this, _, window, cx| this.leeya_enqueue(json!({"op":"catalog"}), window, cx))))
++                .child(IconButton::new("leeya-close", IconName::Close)
++                    .on_click(cx.listener(|this, _, window, cx| this.leeya_toggle(window, cx)))))
++            .when(self.leeya.show_voices, |bar| {
++                let matches = self.leeya.voices.iter().filter(|voice| voice.to_lowercase().contains(&self.leeya.voice_filter)).take(12);
++                bar.child(v_flex().px_2().gap_1()
++                    .child(h_flex().gap_2()
++                        .children(self.leeya.voice_input.clone())
++                        .child(Button::new("leeya-filter", "Buscar").on_click(cx.listener(|this, _, _, cx| {
++                            this.leeya.voice_filter=this.leeya.voice_input.as_ref().map(|input| input.read(cx).text(cx).to_lowercase()).unwrap_or_default(); cx.notify();
++                        })))
++                        .child(Button::new("leeya-voice-id", "Usar identificador").on_click(cx.listener(|this, _, window, cx| {
++                            if let Some(input) = &this.leeya.voice_input {
++                                let value=input.read(cx).text(cx);
++                                this.leeya_enqueue(json!({"op":"voice","value":value.trim()}),window,cx);
++                                this.leeya.show_voices=false; cx.notify();
++                            }
++                        }))))
++                    .children(matches.enumerate().map(|(index, voice)| {
++                        let voice=voice.clone();
++                        Button::new(("leeya-choice",index),voice.clone()).on_click(cx.listener(move |this, _, window, cx| {
++                            this.leeya_enqueue(json!({"op":"voice","value":voice}),window,cx);
++                            this.leeya.show_voices=false; cx.notify();
++                        }))
++                    }).collect::<Vec<_>>()))
++            })
++    }
++
++    pub(crate) fn leeya_bottom(&self, cx: &mut Context<Self>) -> Div {
++        let theme = cx.theme().clone();
++        let colors = theme.colors();
++        let prepared = self.leeya.number("ready", 0.0);
++        let position = self.leeya.number("position", 0.0);
++        let fraction = if prepared > 0.0 { (position/prepared).clamp(0.0,1.0) as f32 } else { 0.0 };
++        let playing = matches!(self.leeya.phase(),"playing"|"buffering");
++        let caption = self.leeya.status["caption"]["current"].as_str().unwrap_or("");
++        let message = self.leeya.error.as_deref().or_else(||self.leeya.status["message"].as_str()).unwrap_or("Listo");
++        v_flex().w_full().flex_shrink_0().bg(colors.toolbar_background).border_t_1().border_color(colors.border).px_2().py_1().gap_1()
++            .child(h_flex().w_full().gap_1()
++                .child(IconButton::new("leeya-back", IconName::Undo).on_click(cx.listener(|this, _, window,cx|this.leeya_enqueue(json!({"op":"seek","value":-10}),window,cx))))
++                .child(IconButton::new("leeya-play", if playing {IconName::DebugPause} else {IconName::PlayFilled}).on_click(cx.listener(|this, _,window,cx|this.leeya_play(window,cx))))
++                .child(IconButton::new("leeya-next", IconName::HistoryRerun).on_click(cx.listener(|this, _,window,cx|this.leeya_enqueue(json!({"op":"seek","value":10}),window,cx))))
++                .child(IconButton::new("leeya-stop", IconName::Stop).on_click(cx.listener(|this, _,window,cx|this.leeya_enqueue(json!({"op":"stop"}),window,cx))))
++                .child({
++                    let entity=cx.entity();
++                    div().id("leeya-progress").relative().flex_1().min_w(px(24.)).h(px(12.)).flex().items_center()
++                        .child(div().w_full().h(px(5.)).rounded_full().bg(colors.border).child(div().h_full().w(relative(fraction)).rounded_full().bg(colors.text_accent)))
++                        .child(canvas(move |bounds, _, cx| { entity.update(cx, |this, _| this.leeya.progress_bounds=Some(bounds)); }, |_,_,_,_| {}).absolute().size_full())
++                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event, window, cx| {
++                            if let Some(bounds)=this.leeya.progress_bounds.filter(|bounds| bounds.size.width>px(0.)) {
++                                let fraction=(f32::from(event.position.x-bounds.left())/f32::from(bounds.size.width)).clamp(0.,1.);
++                                if prepared>0. { this.leeya_enqueue(json!({"op":"seek_absolute","value":prepared*f64::from(fraction)}),window,cx); }
++                            }
++                        }))
++                })
++                .child(Label::new(format!("{:.0}s / {:.0}s",position,prepared)).size(LabelSize::Small))
++                .child(div().id("leeya-speed-input").w(px(58.)).children(self.leeya.speed_input.clone())
++                    .on_action(cx.listener(|this, _: &menu::Confirm, window,cx|this.leeya_set_number("speed",window,cx))))
++                .child(Button::new("leeya-speed", "×").on_click(cx.listener(|this,_,window,cx|this.leeya_set_number("speed",window,cx))))
++                .child(div().id("leeya-volume-input").w(px(52.)).children(self.leeya.volume_input.clone())
++                    .on_action(cx.listener(|this, _: &menu::Confirm, window,cx|this.leeya_set_number("volume",window,cx))))
++                .child(Button::new("leeya-volume", "%").on_click(cx.listener(|this,_,window,cx|this.leeya_set_number("volume",window,cx))))
++                .child(IconButton::new("leeya-export", IconName::Download).on_click(cx.listener(|this,_,window,cx|this.leeya_export(window,cx)))))
++            .child(h_flex().w_full().gap_2().child(Label::new(message.to_owned()).size(LabelSize::Small)).child(div().flex_1()).child(Label::new(caption.to_owned()).color(Color::Accent).size(LabelSize::Small)))
++    }
++}
+diff --git a/crates/workspace/src/status_bar.rs b/crates/workspace/src/status_bar.rs
+index 3d95d1e..e3a9f46 100644
+--- a/crates/workspace/src/status_bar.rs
++++ b/crates/workspace/src/status_bar.rs
+@@ -199,6 +199,9 @@ impl StatusBar {
+                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left,
+                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
+             )
++            .child(IconButton::new("leeya-toggle-reader", IconName::AudioOn)
++                .tooltip(Tooltip::text("leeYa"))
++                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::leeya::ToggleReader), cx)))
+             .children(self.left_items.iter().enumerate().map(|(index, item)| {
+                 render_hideable_item("status-bar-left", index, item.as_ref(), cx)
+             }))
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 6159572..f21e709 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -3,6 +3,7 @@ pub mod dock;
+ pub mod history_manager;
+ pub mod invalid_item_view;
+ pub mod item;
++pub mod leeya;
+ mod modal_layer;
+ mod multi_workspace;
+ #[cfg(test)]
+@@ -1698,6 +1699,7 @@ struct DispatchingKeystrokes {
+ /// The `Workspace` owns everybody's state and serves as a default, "global context",
+ /// that can be used to register a global action to be triggered from any place in the window.
+ pub struct Workspace {
++    leeya: leeya::Reader,
+     weak_self: WeakEntity<Self>,
+     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
+     zoomed: Option<AnyWeakView>,
+@@ -2220,6 +2222,7 @@ impl Workspace {
+         let center = PaneGroup::new(center_pane.clone());
+ 
+         Workspace {
++            leeya: Default::default(),
+             weak_self: weak_handle.clone(),
+             zoomed: None,
+             zoomed_position: None,
+@@ -8526,6 +8529,14 @@ impl Workspace {
+             .is_some_and(|item| !item.capability(cx).editable());
+ 
+         self.add_workspace_actions_listeners(div, window, cx)
++            .on_action(cx.listener(|this, _: &leeya::ToggleReader, window, cx| this.leeya_toggle(window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::ReadSelection, window, cx| this.leeya_read(false, window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::ReadDocument, window, cx| this.leeya_read(true, window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::PlayPause, window, cx| this.leeya_play(window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::StopReading, window, cx| this.leeya_enqueue(serde_json::json!({"op":"stop"}), window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::BackTen, window, cx| this.leeya_enqueue(serde_json::json!({"op":"seek","value":-10}), window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::ForwardTen, window, cx| this.leeya_enqueue(serde_json::json!({"op":"seek","value":10}), window, cx)))
++            .on_action(cx.listener(|this, _: &leeya::ExportAudio, window, cx| this.leeya_export(window, cx)))
+             .on_action(cx.listener(
+                 |_workspace, action_sequence: &settings::ActionSequence, window, cx| {
+                     for action in &action_sequence.0 {
+@@ -10353,6 +10364,7 @@ impl Render for Workspace {
+                 )
+             })
+             .children(self.window_tabs_item.clone())
++            .when(self.leeya.visible, |this| this.child(self.leeya_top(cx)))
+             .on_modifiers_changed(move |_, _, cx| {
+                 for &id in &notification_entities {
+                     cx.notify(id);
+@@ -10751,6 +10763,7 @@ impl Render for Workspace {
+                             }))
+                             .children(self.render_notifications(window, cx)),
+                     )
++                    .when(self.leeya.visible, |parent| parent.child(self.leeya_bottom(cx)))
+                     .when(self.status_bar_visible(cx), |parent| {
+                         parent.child(self.status_bar.clone())
+                     })
+diff --git a/crates/zed/src/zed/app_menus.rs b/crates/zed/src/zed/app_menus.rs
+index aff790d..76444dd 100644
+--- a/crates/zed/src/zed/app_menus.rs
++++ b/crates/zed/src/zed/app_menus.rs
+@@ -10,2 +10,4 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
+     let mut view_items = vec![
++        MenuItem::action("leeYa", workspace::leeya::ToggleReader),
++        MenuItem::separator(),
+         MenuItem::action(

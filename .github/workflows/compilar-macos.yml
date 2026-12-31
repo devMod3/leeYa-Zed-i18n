@@ -1,0 +1,54 @@
+name: Compilar leeYa nativo para Zed-i18n (Mac Intel)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: "2"
+      ZED_I18N_SHARD_CHECKSUMS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v8
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - name: Seleccionar SDK macOS 26 o posterior
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26*.app /Applications/Xcode*.app; do
+            [[ -d "$app/Contents/Developer" ]] || continue
+            sdk=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
+            if [[ "${sdk%%.*}" =~ ^[0-9]+$ ]] && (( ${sdk%%.*} >= 26 )); then
+              echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+              echo "SDK $sdk: $app"
+              exit 0
+            fi
+          done
+          echo "No se encontró un SDK compatible." >&2
+          exit 1
+      - name: Versiones
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          rustup --version
+          uv python install 3.12
+      - name: Aplicar el parche y crear DMG
+        run: bash compilar.sh compilar x86_64
+      - name: Entregar DMG y checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: leeYa-Zed-i18n-Intel
+          path: dist/*
+          if-no-files-found: error
+      - name: Registro de compilación
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compilacion-leeYa-log
+          path: compilacion/compilacion.log
+          if-no-files-found: warn
