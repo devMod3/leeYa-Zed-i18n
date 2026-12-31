@@ -23,6 +23,27 @@ bash instalar.sh motor --mpv "/ruta/mpv" --ffmpeg "/ruta/ffmpeg" --ffprobe "/rut
 ```
 El motor se instala bajo `~/.leeya-native`, con su propio venv, archivos de configuración, caché y socket. No cambia la aplicación leeYa independiente ni getme. Reutiliza el motor Edge-TTS progresivo de la extensión 0.3.1. Puedes quitar la extensión de desarrollo, pero conserva las herramientas de audio hasta confirmar la nueva instalación.
 
+## Desarrollo local en Fedora
+
+En Fedora descarga el repositorio y ejecuta, como usuario normal:
+
+```bash
+git clone https://github.com/devMod3/leeYa-Zed-i18n.git ~/leeYa-Zed-i18n
+cd ~/leeYa-Zed-i18n
+bash desarrollo-fedora.sh
+```
+
+El script instala las dependencias de Fedora que falten, prepara las fuentes localizadas y aplica el parche, usa Cargo en modo de desarrollo incremental, sin símbolos de depuración para ahorrar espacio, y abre una copia aislada. No sustituye Zed-i18n ni su configuración. La primera compilación sigue siendo completa; las siguientes reutilizan `compilacion/fedora/target`. No ejecutar con sudo ni borrar la caché. El motor se instala en `~/.leeya-native` y se actualiza sin recompilar Rust.
+
+Para continuar después de un cambio:
+
+```bash
+git pull --ff-only
+bash desarrollo-fedora.sh
+```
+
+Opciones: `preparar` (solo dependencias y código), `comprobar` (tipos Rust), `compilar` (sin abrir), `motor` (solo motor de audio), `ayuda`. Los registros están en `compilacion/fedora/`. Si necesitas otro disco, fija `LEEYA_FEDORA_HOME` siempre al mismo directorio. La compilación local de Fedora aún debe validarse en un equipo con Fedora y sus dependencias.
+
 ## Compilar en macOS
 **El empaquetador oficial de Zed 1.33.0 exige SDK macOS 26 o superior.** Ventura 13 no dispone normalmente de dicho SDK mediante sus Xcode compatibles. No alteres tu SDK, OS o instalación existente con el fin de forzar la compilación. Una Mac moderna con SDK compatible o el workflow incluido puede generar el binario Intel.
 
